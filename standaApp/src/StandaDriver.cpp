@@ -4,12 +4,14 @@ USAGE...    Motor driver support for the Standa 8SMC5 controller.
 
 */
 
+#include <cstdio>
+#include <cstring>
+
 #include <iocsh.h>
 #include <epicsExit.h>
 #include <epicsExport.h>
 
 #include "StandaDriver.h"
-#include <cstring>
 #include <ximc.h>
 
 #define NINT(f) (int)((f)>0 ? (f)+0.5 : (f)-0.5)
@@ -36,44 +38,46 @@ StandaController::StandaController(const char *portName, const char *StandaPortN
                            0, 0)  // Default priority and stack size
 {
     int axis;
-    StandaAxis *pAxis;
     device_enumeration_t devenum;
     char axis_name[256];
     int axis_count;
+    int connect_count;
     const int probe_flags = ENUMERATE_PROBE;
     const char* enumerate_hints = "";
     char ximc_version_str[32];
     static const char *functionName = "StandaController::StandaController";
 
-    //	ximc_version returns library version string.
+    // ximc_version returns library version string.
     ximc_version( ximc_version_str );
     printf( "libximc version %s\n", ximc_version_str );
 
-    //	Device enumeration function. Returns an opaque pointer to device enumeration data.
+    // Device enumeration function. Returns an opaque pointer to device enumeration data.
     devenum = enumerate_devices( probe_flags, enumerate_hints );
 
-    //	Gets device count from device enumeration data
+    // Gets device count from device enumeration data
     axis_count = get_device_count( devenum );
     printf("found standa axis: %i\n", axis_count );
-    if (axis_count!=numAxes){
+    if (axis_count != numAxes) {
         printf("note: but you want to connect %i axis\n", numAxes);
     }
 
-    //	Terminate if there are no connected devices
+    // Terminate if there are no connected devices
     if (axis_count <= 0)
     {
         asynPrint(this->pasynUserSelf, ASYN_TRACE_ERROR, "%s: no axis found or cannot connect to Standa controller\n", functionName);
+        free_enumerate_devices( devenum );
         return;
     }
 
-    for (axis=0; axis<axis_count; axis++)
+    connect_count = (axis_count < numAxes) ? axis_count : numAxes;
+    for (axis = 0; axis < connect_count; axis++)
     {
-        //	Copy first found device name into a string
-        strcpy( axis_name, get_device_name( devenum, axis ) );
-        pAxis = new StandaAxis(this, axis, axis_name);
+        // Copy found device name into a string
+        snprintf( axis_name, sizeof(axis_name), "%s", get_device_name( devenum, axis ) );
+        new StandaAxis(this, axis, axis_name);
     }
 
-    //	Free memory used by device enumeration data
+    // Free memory used by device enumeration data
     free_enumerate_devices( devenum );
 
     startPoller(movingPollPeriod, idlePollPeriod, 2);
@@ -105,7 +109,7 @@ StandaController::~StandaController()
     for (int i = 0; i < numAxes_; i++) {
         StandaAxis *axis = static_cast<StandaAxis*>(getAxis(i));
 
-        if (axis && axis->device_) {
+        if (axis && axis->device_ != device_undefined) {
             printf("  Axis %d: closing device...\n", i);
             //command_power_off(axis->device_);
             close_device(&axis->device_);
@@ -142,7 +146,7 @@ void StandaController::report(FILE *fp, int level)
 StandaAxis::StandaAxis(StandaController *pC, int axisNo, const char* deviceName)
     : asynMotorAxis(pC, axisNo),
     pC_(pC),
-    device_(0),
+    device_(device_undefined),
     alarmActive_(false)
 {
     static const char *functionName = "StandaAxis::StandaAxis";
@@ -150,10 +154,11 @@ StandaAxis::StandaAxis(StandaController *pC, int axisNo, const char* deviceName)
     //printf("Opening device %s for axis %d\n", deviceName, axisNo);
     device_ = open_device(deviceName);
 
-    if (device_ == 0) {
+    if (device_ == device_undefined) {
         asynPrint(pC_->pasynUserSelf, ASYN_TRACE_ERROR, "%s: axis %d: cannot open device %s\n",
                   functionName, axisNo_, deviceName);
         setIntegerParam(pC_->motorStatusProblem_, 1);
+        callParamCallbacks();
         return;
     }
 
@@ -182,9 +187,10 @@ asynStatus StandaAxis::move(double position, int relative, double minVelocity, d
     static const char *functionName = "StandaAxis::move";
     result_t result;
     move_settings_t ms;
-    //double mres;
 
-    //printf("minV=%.2f, maxV=%.2f, acc=%.2f\n", minVelocity, maxVelocity, acceleration);
+    if (device_ == device_undefined) {
+        return asynError;
+    }
 
     // 1. get the move-settings
     result = get_move_settings(device_, &ms);
@@ -192,10 +198,6 @@ asynStatus StandaAxis::move(double position, int relative, double minVelocity, d
         printf("ERROR: get_move_settings failed\n");
         return asynError;
     }
-    //printf("Current settings: Speed=%u, Accel=%u, Decel=%u\n", ms.Speed, ms.Accel, ms.Decel);
-    //pC_->getDoubleParam(pC_->motorResolution_, &mres);
-    //printf("MRES = %.9g mm/step\n", mres);
-
 
     // 2. set the move-settings
     // factor 10k for velo is ok but there must be a better way to calc the velo...
@@ -211,7 +213,7 @@ asynStatus StandaAxis::move(double position, int relative, double minVelocity, d
 
     // 3. move
     if (relative) {
-        result = command_movr(device_, (unsigned int)relative, 0);
+        result = command_movr(device_, (int)position, 0);
     } else {
         result = command_move(device_, (int)position, 0);
     }
@@ -249,6 +251,10 @@ asynStatus StandaAxis::home(double minVelocity, double maxVelocity, double accel
     static const char *functionName = "StandaAxis::home";
     result_t result;
 
+    if (device_ == device_undefined) {
+        return asynError;
+    }
+
     // there seems to be only one direction for homing
     result = command_home(device_);
 
@@ -265,11 +271,15 @@ asynStatus StandaAxis::stop(double acceleration)
     static const char *functionName = "StandaAxis::stop";
     result_t result;
 
+    if (device_ == device_undefined) {
+        return asynError;
+    }
+
     // Immediately stops the engine, moves it to the STOP state, and sets switches to BREAK mode (windings are short-circuited)
     if (alarmActive_) {
         result = command_stop(device_);
     } else {
-    // Soft stop the engine. The motor is slowing down with the deceleration specified in move_settings.
+        // Soft stop the engine. The motor is slowing down with the deceleration specified in move_settings.
         result = command_sstp(device_);
     }
 
@@ -290,8 +300,13 @@ asynStatus StandaAxis::poll(bool *moving)
 {
     result_t result;
     int done = 0;
-    int limit = 0;
     bool isMoving = false;
+
+    if (device_ == device_undefined) {
+        setIntegerParam(pC_->motorStatusProblem_, 1);
+        callParamCallbacks();
+        return asynError;
+    }
 
     // get the Device state
     result = get_status( device_, &status_ );
@@ -311,7 +326,6 @@ asynStatus StandaAxis::poll(bool *moving)
     setDoubleParam(pC_->motorPosition_, status_.CurPosition);
     isMoving = (status_.MvCmdSts & MVCMD_RUNNING) != 0;
     done = isMoving ? 0 : 1;
-
 
     // Read the limit status
     if (status_.GPIOFlags & STATE_RIGHT_EDGE) {
@@ -337,7 +351,7 @@ asynStatus StandaAxis::poll(bool *moving)
     // set moving state
     setIntegerParam(pC_->motorStatusDone_, done);
     setIntegerParam(pC_->motorStatusMoving_, !done);
-    *moving = done ? false:true;
+    *moving = done ? false : true;
 
 skip:
     callParamCallbacks();
